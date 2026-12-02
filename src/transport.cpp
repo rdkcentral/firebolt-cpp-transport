@@ -92,8 +92,8 @@ void Transport::start()
     client_->init_asio();
     client_->start_perpetual();
 
-    connectionThread_.reset(new websocketpp::lib::thread(&client::run, client_.get()));
-    FIREBOLT_LOG_DEBUG("Transport", "[start] connection thread started");
+    // The IO thread (client::run) is started in connect(), after client_->connect(),
+    // so that websocketpp/asio set up the connection timers before the IO thread runs.
     startMessageWorker();
     connectionStatus_ = TransportState::Disconnected;
     FIREBOLT_LOG_DEBUG("Transport", "[start] transport state transitioned to %d",
@@ -293,6 +293,14 @@ Firebolt::Error Transport::connect(std::string url, MessageCallback onMessage, C
     connectionStatus_ = TransportState::Connecting;
     client_->connect(con);
     FIREBOLT_LOG_DEBUG("Transport", "[connect] connect() dispatched to websocket client");
+
+    // Start the IO thread only now (standard websocketpp order: connect, then run).
+    // start_perpetual() keeps run() alive; the thread is joined in disconnect().
+    if (!connectionThread_ || !connectionThread_->joinable())
+    {
+        connectionThread_.reset(new websocketpp::lib::thread(&client::run, client_.get()));
+        FIREBOLT_LOG_DEBUG("Transport", "[connect] connection thread started");
+    }
 
     return Firebolt::Error::None;
 }
