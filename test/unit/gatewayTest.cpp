@@ -19,10 +19,13 @@
 #include "firebolt/gateway.h"
 #include "firebolt/logger.h"
 #include "gateway_testing.h"
+#include "unit/scriptedGateway.h"
 #include "utils.h"
 #include <arpa/inet.h>
 #include <atomic>
+#include <functional>
 #include <gtest/gtest.h>
+#include <memory>
 #include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -1655,4 +1658,189 @@ TEST_F(GatewayUTest, TimeoutStillDetectedWhileConnected)
     auto result = responseFuture.get();
     // Exact error check ensures checkPromises()'s (unmodified) timeout logic still works correctly.
     EXPECT_EQ(result.error(), Firebolt::Error::Timedout);
+}
+
+// Reconnect and callback rules, against a scripted server that counts the requests it receives.
+class GatewayLifecycleUTest : public ::testing::Test
+{
+protected:
+    static constexpr std::chrono::seconds kTimeout{2};
+
+    Testing::ScriptedGateway server_;
+    std::atomic<int> opened_{0};
+    std::atomic<int> closed_{0};
+
+    void SetUp() override { ASSERT_TRUE(server_.start()); }
+
+    void TearDown() override { GetGatewayInstance().disconnect(); }
+
+    static Firebolt::Config configFor(const Testing::ScriptedGateway& server)
+    {
+        Firebolt::Config cfg;
+        cfg.wsUrl = server.url();
+        return cfg;
+    }
+
+    ConnectionChangeCallback countChanges()
+    {
+        return [this](bool connected, const Firebolt::Error&) { ++(connected ? opened_ : closed_); };
+    }
+
+    static bool eventually(const std::function<bool()>& condition)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        while (!condition() && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return condition();
+    }
+
+    bool connectTo(const Testing::ScriptedGateway& server)
+    {
+        const int before = opened_;
+        return GetGatewayInstance().connect(configFor(server), countChanges()) == Firebolt::Error::None &&
+               eventually([&] { return opened_ > before; });
+    }
+
+    static Firebolt::Error subscribe(const std::string& event, void* usercb)
+    {
+        return GetGatewayInstance().subscribe(event, [](void*, const nlohmann::json&) {}, usercb);
+    }
+};
+
+TEST_F(GatewayLifecycleUTest, SubscribeAfterDisconnectAsksServerAgain)
+{
+    const std::string event = "Test.onAfterDisconnect";
+    IGateway& gateway = GetGatewayInstance();
+    int stale = 0;
+    int fresh = 0;
+
+    ASSERT_TRUE(connectTo(server_));
+    ASSERT_EQ(subscribe(event, &stale), Firebolt::Error::None);
+    ASSERT_EQ(gateway.disconnect(), Firebolt::Error::None);
+    ASSERT_TRUE(connectTo(server_));
+
+    ASSERT_EQ(subscribe(event, &fresh), Firebolt::Error::None);
+    EXPECT_EQ(server_.receivedCount(event), 2u) << "listen was not sent on the new connection";
+
+    // The subscriber left over from the old connection must not keep the new one listening.
+    EXPECT_EQ(gateway.unsubscribe(event, &fresh), Firebolt::Error::None);
+    EXPECT_TRUE(server_.waitForRequest(event, 3, kTimeout));
+    EXPECT_EQ(gateway.unsubscribe(event, &stale), Firebolt::Error::None);
+}
+
+TEST_F(GatewayLifecycleUTest, SubscribeAfterServerDropAsksNewServer)
+{
+    const std::string event = "Test.onAfterDrop";
+    IGateway& gateway = GetGatewayInstance();
+    auto oldServer = std::make_unique<Testing::ScriptedGateway>();
+    ASSERT_TRUE(oldServer->start());
+    int stale = 0;
+    int fresh = 0;
+
+    ASSERT_TRUE(connectTo(*oldServer));
+    ASSERT_EQ(subscribe(event, &stale), Firebolt::Error::None);
+    oldServer.reset();
+    ASSERT_TRUE(eventually([&] { return closed_ > 0; }));
+    ASSERT_TRUE(connectTo(server_));
+
+    ASSERT_EQ(subscribe(event, &fresh), Firebolt::Error::None);
+    EXPECT_EQ(server_.receivedCount(event), 1u) << "listen was not sent to the new server";
+
+    EXPECT_EQ(gateway.unsubscribe(event, &fresh), Firebolt::Error::None);
+    EXPECT_EQ(gateway.unsubscribe(event, &stale), Firebolt::Error::None);
+}
+
+TEST_F(GatewayLifecycleUTest, ConnectAndDisconnectAreRejectedFromEventCallback)
+{
+    const std::string event = "Test.onRejected";
+    IGateway& gateway = GetGatewayInstance();
+    ASSERT_TRUE(connectTo(server_));
+
+    Firebolt::Error connectStatus = Firebolt::Error::None;
+    Firebolt::Error disconnectStatus = Firebolt::Error::None;
+    std::promise<void> done;
+    auto doneFuture = done.get_future();
+    int token = 0;
+    auto onEvent = [&](void*, const nlohmann::json&)
+    {
+        connectStatus = gateway.connect(configFor(server_), countChanges());
+        disconnectStatus = gateway.disconnect();
+        done.set_value();
+    };
+    ASSERT_EQ(gateway.subscribe(event, onEvent, &token), Firebolt::Error::None);
+    server_.notify(event, {{"value", true}});
+
+    ASSERT_EQ(doneFuture.wait_for(kTimeout), std::future_status::ready);
+    EXPECT_EQ(connectStatus, Firebolt::Error::General);
+    EXPECT_EQ(disconnectStatus, Firebolt::Error::General);
+    EXPECT_TRUE(gateway.request("test.ping", nlohmann::json::object()).get()) << "connection no longer usable";
+    EXPECT_EQ(gateway.unsubscribe(event, &token), Firebolt::Error::None);
+}
+
+TEST_F(GatewayLifecycleUTest, ConnectionCallbackMayReconnectButNotDisconnect)
+{
+    IGateway& gateway = GetGatewayInstance();
+    auto oldServer = std::make_unique<Testing::ScriptedGateway>();
+    ASSERT_TRUE(oldServer->start());
+
+    Firebolt::Error disconnectStatus = Firebolt::Error::None;
+    Firebolt::Error reconnectStatus = Firebolt::Error::General;
+    std::promise<void> dropped;
+    auto droppedFuture = dropped.get_future();
+    auto onChange = [&](bool connected, const Firebolt::Error&)
+    {
+        if (connected)
+        {
+            ++opened_;
+            return;
+        }
+        disconnectStatus = gateway.disconnect();
+        reconnectStatus = gateway.connect(configFor(server_), countChanges());
+        dropped.set_value();
+    };
+    ASSERT_EQ(gateway.connect(configFor(*oldServer), onChange), Firebolt::Error::None);
+    ASSERT_TRUE(eventually([&] { return opened_ == 1; }));
+    oldServer.reset();
+
+    ASSERT_EQ(droppedFuture.wait_for(kTimeout), std::future_status::ready);
+    EXPECT_EQ(disconnectStatus, Firebolt::Error::General);
+    EXPECT_EQ(reconnectStatus, Firebolt::Error::None);
+    ASSERT_TRUE(eventually([&] { return opened_ == 2; }));
+    EXPECT_TRUE(gateway.request("test.ping", nlohmann::json::object()).get());
+}
+
+TEST_F(GatewayLifecycleUTest, DisconnectReturnsWhenConnectionCallbackReconnects)
+{
+    IGateway& gateway = GetGatewayInstance();
+    std::atomic<bool> reconnectOnDrop{true};
+    std::atomic<Firebolt::Error> reconnectStatus{Firebolt::Error::None};
+    auto server = std::make_unique<Testing::ScriptedGateway>();
+    ASSERT_TRUE(server->start());
+    const Firebolt::Config cfg = configFor(*server);
+    auto onChange = [&](bool connected, const Firebolt::Error&)
+    {
+        if (connected)
+        {
+            ++opened_;
+        }
+        else if (reconnectOnDrop.exchange(false))
+        {
+            reconnectStatus = gateway.connect(cfg, countChanges());
+        }
+    };
+    ASSERT_EQ(gateway.connect(cfg, onChange), Firebolt::Error::None);
+    ASSERT_TRUE(eventually([&] { return opened_ == 1; }));
+
+    auto disconnected = std::async(std::launch::async, [&] { return gateway.disconnect(); });
+    const bool returned = disconnected.wait_for(kTimeout) == std::future_status::ready;
+    if (!returned)
+    {
+        server.reset(); // drops the connection the callback opened, so this fails instead of hanging
+    }
+    ASSERT_TRUE(returned) << "disconnect() hung";
+    EXPECT_EQ(disconnected.get(), Firebolt::Error::None);
+    EXPECT_EQ(reconnectStatus.load(), Firebolt::Error::AlreadyConnected);
+    EXPECT_TRUE(connectTo(*server)) << "connect() must work again once disconnect() has returned";
 }

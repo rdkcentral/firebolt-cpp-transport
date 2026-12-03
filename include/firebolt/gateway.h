@@ -42,6 +42,9 @@ public:
     // NOTE: onConnectionChange always runs on the websocketpp IO thread, so it must
     // be thread-safe and must not call blocking APIs (get/invoke/subscribe): replies
     // are read on that same thread and the call would just time out.
+    // disconnect() returns Error::General when called from that callback; connect() and
+    // disconnect() both return Error::General when called from an event or resume callback.
+    // connect() returns Error::AlreadyConnected while a disconnect() is running.
     virtual Firebolt::Error connect(const Firebolt::Config& config, ConnectionChangeCallback onConnectionChange) = 0;
     virtual Firebolt::Error disconnect() = 0;
 

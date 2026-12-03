@@ -263,8 +263,14 @@ TEST_F(TransportIntegrationUTest, ReconnectAfterFailedConnectAndAfterDisconnect)
         auto future = promise.get_future();
         armed = true;
         EXPECT_EQ(transport.connect(uri, onMessage, onConnectionChange), Firebolt::Error::None);
-        EXPECT_EQ(future.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
-        return future.valid() && future.get();
+        if (future.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready)
+        {
+            ADD_FAILURE() << "Connection callback timed out";
+            // Stop the IO thread so a late callback cannot touch the locals above.
+            transport.disconnect();
+            return false;
+        }
+        return future.get();
     };
 
     // The IO thread started by the failed attempt is reused (not duplicated) by the next connect().

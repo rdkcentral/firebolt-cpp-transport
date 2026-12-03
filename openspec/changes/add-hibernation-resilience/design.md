@@ -14,7 +14,7 @@ App Gateway is assumed to keep the WebSocket open and to hold traffic while the 
 Current transport behavior (`src/gateway.cpp`):
 
 - `Client::Caller::timestamp` is `steady_clock::now()` at enqueue. The watchdog thread runs `checkPromises()` every `watchdogCycle_ms` (500 ms) and fails callers older than `waitTime_ms` (3000 ms).
-- `GatewayImpl::subscribe` / `unsubscribe` block on `future.wait_for(50ms)` for the `listen` acknowledgement.
+- `GatewayImpl::subscribe` blocks for up to `waitTime_ms`, and `unsubscribe` for up to 50 ms, for the `listen` acknowledgement.
 
 After any stop longer than about 3 s, the first watchdog tick fails every pending request, and a stop during an acknowledgement wait fails that subscription. Responses that arrive later have no matching caller, so the transport logs "No receiver for a message" and drops them.
 
@@ -74,7 +74,7 @@ last_real = now_real
 
 ### D2: Measure acknowledgement waits in active time
 
-Replace `future.wait_for(50ms)` in `subscribe` and `unsubscribe` with a loop: `wait_for(10ms)` slices until the future is ready or the active elapsed time reaches 50 ms. A stop during the wait adds no active time.
+Replace the single `future.wait_for` in `subscribe` and `unsubscribe` with a loop: `wait_for(10ms)` slices until the future is ready or the active elapsed time reaches the budget (`waitTime_ms` for `subscribe`, 50 ms for `unsubscribe`). A stop during the wait adds no active time.
 
 ### D3: Lifecycle-agnostic resume callback on `IGateway`
 
@@ -106,7 +106,7 @@ App Gateway may keep holding traffic for a nondeterministic time after the proce
 
 - On resume detection, `ActiveClock` records `graceUntil = active + resumeGrace_ms`. The default for `Config::resumeGrace_ms` is 5000; 0 disables the grace period.
 - **Requests:** a request pending at resume, or sent while `active < graceUntil`, is failed only when `active > max(enqueue + waitTime_ms, graceUntil)`.
-- **Acknowledgement waits:** `subscribe` and `unsubscribe` called while `active < graceUntil` wait until `max(50 ms, graceUntil − active)` of active time has elapsed. A late acknowledgement within that window succeeds. Outside the window, the existing 50 ms behavior is unchanged.
+- **Acknowledgement waits:** `subscribe` and `unsubscribe` called while `active < graceUntil` wait until `max(budget, graceUntil − active)` of active time has elapsed. A late acknowledgement within that window succeeds. Outside the window, the budgets in D2 apply.
 - **Determinism:** the grace period is measured in active time from an injected clock, so tests drive it exactly. The fake gateway's "held after thaw" delay is scripted per test and does not depend on wall-clock timing.
 
 *Alternatives considered:*

@@ -5,10 +5,11 @@
   global:
     extern "C++" {
       Firebolt::*;
-      "vtable for Firebolt::*";
-      "typeinfo for Firebolt::*";
-      "typeinfo name for Firebolt::*";
     };
+    # vtable, typeinfo and typeinfo-name of Firebolt types (e.g. IGateway, which consumers mock).
+    _ZTVN8Firebolt*;
+    _ZTIN8Firebolt*;
+    _ZTSN8Firebolt*;
   local:
     *;
 };

@@ -12,7 +12,7 @@ TDD is the first-order rule for this change: every behavior below is introduced 
 - Transport detects a resume, meaning a stopped-time gap, and reports it through a new, lifecycle-agnostic resume callback on `IGateway`, with the stopped duration.
 - The gap threshold is configurable through a new `Config::stopGapThreshold_ms`.
 - **Post-resume grace:** App Gateway may keep holding traffic for a nondeterministic time after the process thaws. For `Config::resumeGrace_ms` after a resume, request deadlines and acknowledgement waits are extended so that held responses are not reported as timeouts.
-- The 50 ms subscribe and unsubscribe acknowledgement waits measure active time, so a freeze during the wait does not fail the call.
+- The subscribe (`waitTime_ms`) and unsubscribe (50 ms) acknowledgement waits measure active time, so a freeze during the wait does not fail the call.
 - Client (`firebolt-cpp-client`, a separate repo) registers for the transport resume callback. App Gateway **drops** lifecycle events during passivation, so on resume the client calls `Lifecycle2.state` and, if the state changed, delivers one `Lifecycle2.onStateChanged` notification to existing subscribers.
 - Every behavior is delivered test-first (see Delivery Principle). A freeze harness (`SIGSTOP`/`SIGCONT`) is the final end-to-end check (AC5).
 - **BREAKING (ABI):** adds a virtual method to `IGateway` and fields to `Config`. Source-compatible for callers; consumers must rebuild.
