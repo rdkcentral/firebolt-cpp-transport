@@ -41,6 +41,9 @@ add_library(${TARGET}
 )
 
 add_library(${TARGET}::${TARGET} ALIAS ${TARGET})
+if(FIREBOLT_TRANSPORT_ACK_OBSERVER)
+    target_compile_definitions(${TARGET} PRIVATE FIREBOLT_TRANSPORT_ACK_OBSERVER=1)
+endif()
 
 if(ENABLE_LEGACY_RPC_V1)
     set(FIREBOLT_LEGACY_RPC_V1 true)
@@ -51,6 +54,14 @@ endif()
 if(ENABLE_TESTS)
     target_compile_options(${TARGET} PRIVATE --coverage -g -O0 -fno-inline)
     target_link_options(${TARGET} PRIVATE --coverage)
+elseif(UNIX AND NOT APPLE)
+    # Boost.Asio is header-only and forces default visibility on its own headers, so
+    # -fvisibility=hidden alone still exports its templates/statics (e.g. any_executor
+    # dispatch tables). Restrict exports to the Firebolt API so another Boost copy in the
+    # same process (e.g. a JS runtime) can never be merged with ours by the dynamic loader.
+    set(EXPORT_MAP "${CMAKE_CURRENT_SOURCE_DIR}/FireboltTransport.map")
+    target_link_options(${TARGET} PRIVATE "-Wl,--version-script=${EXPORT_MAP}")
+    set_target_properties(${TARGET} PROPERTIES LINK_DEPENDS "${EXPORT_MAP}")
 endif()
 
 find_package(nlohmann_json CONFIG REQUIRED)
