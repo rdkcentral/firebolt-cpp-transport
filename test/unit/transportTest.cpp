@@ -243,6 +243,46 @@ TEST_F(TransportUTest, ConnectionFailure)
     EXPECT_NE(errorFuture.get(), Firebolt::Error::None);
 }
 
+TEST_F(TransportIntegrationUTest, ReconnectAfterFailedConnectAndAfterDisconnect)
+{
+    Transport transport;
+    std::promise<bool> promise;
+    std::atomic<bool> armed(false);
+    auto onConnectionChange = [&](bool connected, const Firebolt::Error&)
+    {
+        if (armed.exchange(false))
+        {
+            promise.set_value(connected);
+        }
+    };
+    auto onMessage = [](const nlohmann::json&) {};
+
+    auto connectAndWait = [&](const std::string& uri)
+    {
+        promise = std::promise<bool>();
+        auto future = promise.get_future();
+        armed = true;
+        EXPECT_EQ(transport.connect(uri, onMessage, onConnectionChange), Firebolt::Error::None);
+        if (future.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready)
+        {
+            ADD_FAILURE() << "Connection callback timed out";
+            // Stop the IO thread so a late callback cannot touch the locals above.
+            transport.disconnect();
+            return false;
+        }
+        return future.get();
+    };
+
+    // The IO thread started by the failed attempt is reused (not duplicated) by the next connect().
+    EXPECT_FALSE(connectAndWait("ws://localhost:49151"));
+    EXPECT_TRUE(connectAndWait(m_uri));
+    EXPECT_EQ(transport.disconnect(), Firebolt::Error::None);
+
+    // disconnect() joined the IO thread and reset the client; connect() must start a new one.
+    EXPECT_TRUE(connectAndWait(m_uri));
+    EXPECT_EQ(transport.disconnect(), Firebolt::Error::None);
+}
+
 TEST_F(TransportIntegrationUTest, ConnectWhenAlreadyConnected)
 {
     Transport transport;

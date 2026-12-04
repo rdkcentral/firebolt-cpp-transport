@@ -47,7 +47,7 @@ The transport SHALL treat an interval between consecutive clock samples as stopp
 - **THEN** the effective threshold is 2000 ms, and a warning is logged
 
 ### Requirement: Post-resume grace period tolerates traffic held after thaw
-After a resume is detected, the transport SHALL open a grace window lasting `Config::resumeGrace_ms` of active time. A request pending at the resume, or sent during the window, SHALL NOT fail with `Error::Timedout` before the window ends. An acknowledgement wait started during the window SHALL last until the window ends, and at least 50 ms of active time. Setting `resumeGrace_ms = 0` SHALL disable the grace period.
+After a resume is detected, the transport SHALL open a grace window lasting `Config::resumeGrace_ms` of active time. A request pending at the resume, or sent during the window, SHALL NOT fail with `Error::Timedout` before the window ends. An acknowledgement wait started during the window SHALL last until the window ends, and at least its normal budget of active time. Setting `resumeGrace_ms = 0` SHALL disable the grace period.
 
 #### Scenario: Response held after thaw beyond waitTime_ms
 - **WHEN** `waitTime_ms = 3000` and `resumeGrace_ms = 5000`, a request is pending across a stop, and the gateway delivers the response 4000 ms of active time after the resume
@@ -70,15 +70,15 @@ After a resume is detected, the transport SHALL open a grace window lasting `Con
 - **THEN** the request fails after `waitTime_ms` of active time, as in the requirement for active-time request timeouts
 
 ### Requirement: Subscription acknowledgement waits count active time only
-`IGateway::subscribe` and `IGateway::unsubscribe` SHALL wait for the gateway acknowledgement until it arrives or 50 ms of active time has elapsed. Stopped time SHALL NOT count toward that wait.
+`IGateway::subscribe` SHALL wait for the gateway acknowledgement until it arrives or `waitTime_ms` of active time has elapsed, and `IGateway::unsubscribe` until it arrives or 50 ms of active time has elapsed. Stopped time SHALL NOT count toward either wait.
 
 #### Scenario: Stop during subscribe acknowledgement wait
-- **WHEN** `subscribe` is waiting for its acknowledgement, the process is stopped for longer than 50 ms, and the acknowledgement arrives within 50 ms of active time after the resume
+- **WHEN** `subscribe` is waiting for its acknowledgement, the process is stopped for longer than `waitTime_ms`, and the acknowledgement arrives after the resume with less than `waitTime_ms` of active time elapsed
 - **THEN** `subscribe` returns `Error::None`, and the subscription stays registered
 
 #### Scenario: Missing acknowledgement still times out
 - **WHEN** `subscribe` is waiting and no acknowledgement arrives, with no stop
-- **THEN** `subscribe` returns `Error::Timedout` after about 50 ms, and the local subscription is removed (existing behavior)
+- **THEN** `subscribe` returns `Error::Timedout` after about `waitTime_ms`, and the local subscription is removed (existing behavior)
 
 #### Scenario: Missing unsubscribe acknowledgement
 - **WHEN** `unsubscribe` is waiting and no acknowledgement arrives within 50 ms of active time

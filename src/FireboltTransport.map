@@ -1,0 +1,15 @@
+# Export only the Firebolt API. Boost.Asio forces default visibility on its own headers,
+# so without this the library also exports its Boost/websocketpp templates and statics,
+# which the dynamic loader then shares with any other Boost copy loaded in the process.
+{
+  global:
+    extern "C++" {
+      Firebolt::*;
+    };
+    # vtable, typeinfo and typeinfo-name of Firebolt types (e.g. IGateway, which consumers mock).
+    _ZTVN8Firebolt*;
+    _ZTIN8Firebolt*;
+    _ZTSN8Firebolt*;
+  local:
+    *;
+};

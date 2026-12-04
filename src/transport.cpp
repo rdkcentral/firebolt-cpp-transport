@@ -92,8 +92,8 @@ void Transport::start()
     client_->init_asio();
     client_->start_perpetual();
 
-    connectionThread_.reset(new websocketpp::lib::thread(&client::run, client_.get()));
-    FIREBOLT_LOG_DEBUG("Transport", "[start] connection thread started");
+    // The IO thread (client::run) is started in connect(), after client_->connect(),
+    // so that websocketpp/asio set up the connection timers before the IO thread runs.
     startMessageWorker();
     connectionStatus_ = TransportState::Disconnected;
     FIREBOLT_LOG_DEBUG("Transport", "[start] transport state transitioned to %d",
@@ -115,7 +115,11 @@ void Transport::startMessageWorker()
 void Transport::stopMessageWorker()
 {
     FIREBOLT_LOG_DEBUG("Transport", "[message-worker] stop requested");
-    stopMessageWorker_ = true;
+    {
+        // Under the queue lock so the worker cannot miss the wake-up between checking the flag and waiting.
+        std::lock_guard<std::mutex> lock(messageQueueMutex_);
+        stopMessageWorker_ = true;
+    }
     messageQueueCv_.notify_all();
 
     if (messageWorkerThread_.joinable())
@@ -278,7 +282,10 @@ Firebolt::Error Transport::connect(std::string url, MessageCallback onMessage, C
         return Firebolt::Error::NotConnected;
     }
 
-    connectionHandle_ = con->get_handle();
+    {
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        connectionHandle_ = con->get_handle();
+    }
 
     con->set_open_handler(
         websocketpp::lib::bind(&Transport::onOpen, this, client_.get(), websocketpp::lib::placeholders::_1));
@@ -293,6 +300,14 @@ Firebolt::Error Transport::connect(std::string url, MessageCallback onMessage, C
     connectionStatus_ = TransportState::Connecting;
     client_->connect(con);
     FIREBOLT_LOG_DEBUG("Transport", "[connect] connect() dispatched to websocket client");
+
+    // Start the IO thread only now (standard websocketpp order: connect, then run).
+    // start_perpetual() keeps run() alive; the thread is joined in disconnect().
+    if (!connectionThread_ || !connectionThread_->joinable())
+    {
+        connectionThread_.reset(new websocketpp::lib::thread(&client::run, client_.get()));
+        FIREBOLT_LOG_DEBUG("Transport", "[connect] connection thread started");
+    }
 
     return Firebolt::Error::None;
 }
@@ -358,12 +373,15 @@ Firebolt::Error Transport::disconnect()
                                              std::chrono::steady_clock::now() - t0_mw)
                                              .count()));
 
-    client_ = std::make_unique<client>();
+    {
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        connectionStatus_ = TransportState::NotStarted;
+        client_ = std::make_unique<client>();
+    }
     {
         std::lock_guard<std::mutex> lock(responseHeadersMutex_);
         responseHeaders_.clear();
     }
-    connectionStatus_ = TransportState::NotStarted;
     FIREBOLT_LOG_DEBUG("Transport", "[disconnect] transport reset complete, state=%d",
                        static_cast<int>(connectionStatus_.load()));
     return Firebolt::Error::None;
@@ -376,6 +394,7 @@ unsigned Transport::getNextMessageID()
 
 Firebolt::Error Transport::send(const std::string& method, const nlohmann::json& params, const unsigned id)
 {
+    std::lock_guard<std::mutex> lock(clientMutex_);
     if (connectionStatus_ != TransportState::Connected)
     {
         FIREBOLT_LOG_WARNING("Transport", "[send] rejected method='%s' id=%u (state=%d)", method.c_str(), id,

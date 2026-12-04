@@ -93,6 +93,7 @@ private:
     enum class TransportState;
 
     std::unique_ptr<websocketpp::client<websocketpp::config::asio_client>> client_;
+    std::mutex clientMutex_; // send() may run on any thread while client_ or connectionHandle_ changes
     std::atomic<TransportState> connectionStatus_;
     std::atomic<unsigned> id_counter_ = 0;
     bool debugEnabled_ = false;

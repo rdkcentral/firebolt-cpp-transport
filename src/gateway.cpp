@@ -25,6 +25,7 @@
 #include "gateway_testing.h"
 #include "transport.h"
 #include "utils.h"
+#include <algorithm>
 #include <any>
 #include <assert.h>
 #include <chrono>
@@ -36,7 +37,6 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <queue>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,13 +51,11 @@ constexpr std::chrono::milliseconds kAckTimeout{50};
 constexpr std::chrono::milliseconds kAckPollSlice{10};
 constexpr const char* kResumeEventName = "<transport.resume>";
 
-using Timestamp = std::chrono::time_point<std::chrono::steady_clock>;
 using MessageID = uint32_t;
 
-static long long elapsedMs(Timestamp since)
-{
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since).count();
-}
+// Mark the threads that run user callbacks, where some gateway calls would wait on the calling thread.
+static thread_local bool isNotificationWorker = false;
+static thread_local bool inConnectionCallback = false;
 
 IGateway::~IGateway() = default;
 
@@ -87,8 +85,6 @@ class Client
 
     std::map<MessageID, std::shared_ptr<Caller>> queue;
     mutable std::mutex queue_mtx;
-    std::set<MessageID> invokes;
-    mutable std::mutex invokes_mtx;
 
     IClientTransport& transport_;
     ActiveClock& clock_;
@@ -164,17 +160,6 @@ public:
         }
     }
 
-    // Firebolt::Error send(const std::string& method, const nlohmann::json& parameters)
-    // {
-    //     MessageID id = transport_.getNextMessageID();
-    //     {
-    //         std::lock_guard lck(invokes_mtx);
-    //         invokes.insert(id);
-    //     }
-    //     FIREBOLT_LOG_DEBUG("Gateway", "[send] upstream produce method='%s' id=%u", method.c_str(), id);
-    //     return transport_.send(method, parameters, id);
-    // }
-
     std::future<Result<nlohmann::json>> request(const std::string& method, const nlohmann::json& parameters,
                                                 std::optional<MessageID> idOpt)
     {
@@ -227,15 +212,6 @@ public:
     void response(const nlohmann::json& message)
     {
         MessageID id = message["id"];
-        {
-            std::lock_guard lck(invokes_mtx);
-            if (invokes.find(id) != invokes.end())
-            {
-                FIREBOLT_LOG_DEBUG("Gateway", "[response] dropping self-originated invoke ack id=%u", id);
-                invokes.erase(id);
-                return;
-            }
-        }
         // Grab and erase the caller under the mutex, then fulfill the promise
         // after releasing it.  Holding the mutex across set_value() / logging
         // adds unnecessary contention and risks deadlock if a continuation
@@ -296,6 +272,7 @@ class Server
         std::string eventName;
         const EventCallback lambda;
         void* usercb;
+        bool listening = true; // the current connection was asked to listen for eventName
     };
 
     struct QueuedNotification
@@ -317,6 +294,13 @@ class Server
     std::mutex workerLifecycle_mtx_;
     std::mutex workerStop_mtx_;
     bool workerJoining_ = false;
+
+    // Requires eventMap_mtx.
+    bool isListeningLocked(const std::string& event) const
+    {
+        return std::any_of(eventList.begin(), eventList.end(),
+                           [&event](const CallbackDataEvent& e) { return e.listening && e.eventName == event; });
+    }
 
 public:
     Server() = default;
@@ -388,6 +372,7 @@ public:
 
     void processQueuedNotifications()
     {
+        isNotificationWorker = true;
         while (true)
         {
             QueuedNotification notification;
@@ -439,7 +424,8 @@ public:
         }
     }
 
-    Firebolt::Error subscribe(const std::string& event, EventCallback callback, void* usercb)
+    // alreadyListening reports whether another subscriber had already asked the connection to listen.
+    Firebolt::Error subscribe(const std::string& event, EventCallback callback, void* usercb, bool& alreadyListening)
     {
         ensureNotificationWorkerStarted();
 
@@ -455,6 +441,7 @@ public:
             return Firebolt::Error::General;
         }
 
+        alreadyListening = isListeningLocked(event);
         eventList.push_back(callbackData);
         FIREBOLT_LOG_DEBUG("Gateway", "[subscribe] local subscriber added event='%s', total_subscribers=%zu",
                            event.c_str(), eventList.size());
@@ -533,18 +520,21 @@ public:
         notificationQueueCv_.notify_one();
     }
 
-    bool isAnySubscriber(const std::string& method)
+    bool isListening(const std::string& event)
     {
         std::lock_guard lck(eventMap_mtx);
+        return isListeningLocked(event);
+    }
 
+    // Call when the connection ends. Subscribers stay registered, but the next subscribe() for
+    // their event must ask the server again.
+    void forgetListening()
+    {
+        std::lock_guard lck(eventMap_mtx);
         for (auto& callback : eventList)
         {
-            if (callback.eventName == method)
-            {
-                return true;
-            }
+            callback.listening = false;
         }
-        return false;
     }
 };
 
@@ -576,7 +566,7 @@ private:
     std::mutex cleanup_mtx;
     bool connectionStarted{false};
     uint64_t connectionCleanupGeneration{0};
-    std::atomic<bool> connectInProgress{false};
+    std::mutex lifecycle_mtx_; // keeps connect() and disconnect() from overlapping
 #ifdef FIREBOLT_TRANSPORT_TESTING
     bool disconnectBeforeConnectFinalization{false};
 #endif
@@ -610,16 +600,21 @@ public:
     {
         assert(onConnectionChange != nullptr);
 
-        bool expected = false;
-        if (!connectInProgress.compare_exchange_strong(expected, true))
+        // Disconnect cleanup waits for the notification worker while holding the lock connect() needs.
+        if (isNotificationWorker)
         {
+            FIREBOLT_LOG_ERROR("Gateway", "[connect] not allowed from an event or resume callback");
+            return Firebolt::Error::General;
+        }
+
+        // Never wait here: a running disconnect() may be waiting for the calling thread, for
+        // example when the connection callback reconnects.
+        std::unique_lock<std::mutex> lifecycleLock(lifecycle_mtx_, std::try_to_lock);
+        if (!lifecycleLock.owns_lock())
+        {
+            FIREBOLT_LOG_WARNING("Gateway", "[connect] rejected: connect() or disconnect() already running");
             return Firebolt::Error::AlreadyConnected;
         }
-        struct ConnectAttemptGuard
-        {
-            std::atomic<bool>& inProgress;
-            ~ConnectAttemptGuard() { inProgress.store(false); }
-        } connectAttemptGuard{connectInProgress};
         {
             std::lock_guard<std::mutex> lock(cleanup_mtx);
             if (connectionStarted)
@@ -758,6 +753,14 @@ public:
 
     virtual Firebolt::Error disconnect() override
     {
+        // disconnect() joins the threads that run these callbacks.
+        if (isNotificationWorker || inConnectionCallback)
+        {
+            FIREBOLT_LOG_ERROR("Gateway", "[disconnect] not allowed from a Firebolt callback");
+            return Firebolt::Error::General;
+        }
+        std::lock_guard<std::mutex> lifecycleLock(lifecycle_mtx_);
+
         FIREBOLT_LOG_DEBUG("Gateway", "[disconnect] transport.disconnect() start");
         auto t0_disc = std::chrono::steady_clock::now();
         Firebolt::Error status = transport.disconnect();
@@ -782,14 +785,14 @@ public:
 
     Firebolt::Error subscribe(const std::string& event, EventCallback callback, void* usercb) override
     {
-        bool alreadySubscribed = server.isAnySubscriber(event);
-        Firebolt::Error status = server.subscribe(event, callback, usercb);
+        bool alreadyListening = false;
+        Firebolt::Error status = server.subscribe(event, callback, usercb, alreadyListening);
         if (status != Firebolt::Error::None)
         {
             return status;
         }
 
-        if (alreadySubscribed)
+        if (alreadyListening)
         {
             FIREBOLT_LOG_DEBUG("Gateway", "[subscribe] upstream subscribe skipped; already subscribed event='%s'",
                                event.c_str());
@@ -856,7 +859,7 @@ public:
             return status;
         }
 
-        if (server.isAnySubscriber(event))
+        if (server.isListening(event))
         {
             FIREBOLT_LOG_DEBUG("Gateway",
                                "[unsubscribe] retaining upstream subscription for event='%s' (other listeners remain)",
@@ -1045,6 +1048,11 @@ private:
 
         if (listener)
         {
+            struct CallbackScope
+            {
+                CallbackScope() { inConnectionCallback = true; }
+                ~CallbackScope() { inConnectionCallback = false; }
+            } callbackScope;
             listener(connected, error);
         }
         else
@@ -1211,6 +1219,11 @@ private:
                                                           .count()));
         }
         client.cancelAll();
+        server.forgetListening();
+        {
+            std::lock_guard<std::mutex> rpcLock(rpcv1_eventMap_mtx);
+            rpcv1_eventMap.clear();
+        }
         FIREBOLT_LOG_DEBUG("Gateway", "[disconnect] stopping notification worker...");
         auto t0_nw = std::chrono::steady_clock::now();
         server.stopNotificationWorker();
