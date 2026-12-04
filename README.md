@@ -8,7 +8,7 @@ A C++17 WebSocket + JSON-RPC 2.0 transport library shared by all Firebolt C++ SD
 Your App / Firebolt SDK
     │
     ▼
-IHelper  (get<T> / set / invoke / subscribe)
+IHelper  (get<T> / invoke / subscribe)
     │
     ▼
 IGateway  (JSON-RPC 2.0 framing over WebSocket)
@@ -51,6 +51,10 @@ subscription, including mixed-case module names such as
 delivery until the last subscriber is removed. Use the same wire spelling for
 subscribe, unsubscribe, and notifications; event names are not case-folded.
 
+`connect()` and `disconnect()` return `Error::General` when called from an event
+or resume callback (`disconnect()` also from the connection callback), and
+`connect()` returns `Error::AlreadyConnected` while a `disconnect()` is running.
+
 ### `IHelper` — typed wrapper over IGateway
 ```cpp
 IHelper& helper = Firebolt::Helpers::GetHelperInstance();
@@ -59,6 +63,10 @@ helper.invoke("lifecycle.ready", {});
 SubscriptionId id = helper.subscribe<EventJson>("device.onNameChanged", callback, userdata);
 helper.unsubscribe("device.onNameChanged", id);
 ```
+
+`SubscriptionManager::dispatch(eventName, payload)` (`IHelper::dispatchLocal`) delivers a
+payload to an owner's local subscribers on the calling thread, without sending anything
+on the wire. `IHelper` implementations that do not override `dispatchLocal` return `Error::General`.
 
 ### `Firebolt::Error` — error codes
 | Value | Meaning |
@@ -87,9 +95,6 @@ stopped before the original budget expired, with no exit record at stop. Entry
 is observation, not a blocking barrier; no timeout or poll slice is extended.
 Unsubscribe's ordinary success return on ACK timeout is unchanged: an exit
 record with `ready: false` cannot qualify ACK receipt.
-
-Observer SDK artifacts require separate provenance. Their local test evidence
-does not qualify production release builds, actual Dobby/memcr or GUI survival.
 
 Dependencies (GTest, nlohmann_json, websocketpp, gcovr) are only available inside the CI Docker image. Use the helper scripts:
 
