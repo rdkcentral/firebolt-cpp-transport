@@ -243,6 +243,46 @@ TEST_F(TransportUTest, ConnectionFailure)
     EXPECT_NE(errorFuture.get(), Firebolt::Error::None);
 }
 
+TEST_F(TransportIntegrationUTest, ReconnectAfterFailedConnectAndAfterDisconnect)
+{
+    Transport transport;
+    std::promise<bool> promise;
+    std::atomic<bool> armed(false);
+    auto onConnectionChange = [&](bool connected, const Firebolt::Error&)
+    {
+        if (armed.exchange(false))
+        {
+            promise.set_value(connected);
+        }
+    };
+    auto onMessage = [](const nlohmann::json&) {};
+
+    auto connectAndWait = [&](const std::string& uri)
+    {
+        promise = std::promise<bool>();
+        auto future = promise.get_future();
+        armed = true;
+        EXPECT_EQ(transport.connect(uri, onMessage, onConnectionChange), Firebolt::Error::None);
+        if (future.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready)
+        {
+            ADD_FAILURE() << "Connection callback timed out";
+            // Stop the IO thread so a late callback cannot touch the locals above.
+            transport.disconnect();
+            return false;
+        }
+        return future.get();
+    };
+
+    // The IO thread started by the failed attempt is reused (not duplicated) by the next connect().
+    EXPECT_FALSE(connectAndWait("ws://localhost:49151"));
+    EXPECT_TRUE(connectAndWait(m_uri));
+    EXPECT_EQ(transport.disconnect(), Firebolt::Error::None);
+
+    // disconnect() joined the IO thread and reset the client; connect() must start a new one.
+    EXPECT_TRUE(connectAndWait(m_uri));
+    EXPECT_EQ(transport.disconnect(), Firebolt::Error::None);
+}
+
 TEST_F(TransportIntegrationUTest, ConnectWhenAlreadyConnected)
 {
     Transport transport;
@@ -302,6 +342,7 @@ TEST_F(TransportIntegrationUTest, HeaderInjectionAndResponseHeaderRetrieval)
                 auto con = headerServer.get_con_from_hdl(hdl);
                 if (con)
                 {
+                    con->append_header("X-Response-Header", "ResponseValue");
                     std::string headerValue;
                     bool found = false;
                     const auto& requestHeaders = con->get_request().get_headers();
@@ -428,6 +469,14 @@ TEST_F(TransportIntegrationUTest, HeaderInjectionAndResponseHeaderRetrieval)
 
     auto stdHeader = transport.getResponseHeader("Sec-WebSocket-Accept");
     EXPECT_TRUE(stdHeader.has_value());
+
+    auto responseHeader = transport.getResponseHeader("X-Response-Header");
+    ASSERT_TRUE(responseHeader.has_value());
+    EXPECT_EQ(responseHeader.value(), "ResponseValue");
+    EXPECT_EQ(transport.getResponseHeader("x-response-header"), responseHeader);
+    EXPECT_EQ(transport.getResponseHeader("X-RESPONSE-HEADER"), responseHeader);
+    EXPECT_EQ(transport.getResponseHeader("x-ReSpOnSe-HeAdEr"), responseHeader);
+    EXPECT_EQ(transport.getResponseHeader("sec-websocket-accept"), stdHeader);
 
     auto customHeader = transport.getResponseHeader("X-Test-Header");
     EXPECT_EQ(customHeader, std::nullopt);
