@@ -1,3 +1,24 @@
+## [1.1.14](https://github.com/rdkcentral/firebolt-cpp-transport/compare/v1.1.13...v1.1.14)
+
+### Added
+- Hibernation tolerance: request timeouts and subscribe/unsubscribe acknowledgement waits now count only active time, so a frozen process (SIGSTOP, cgroup freeze) no longer fails its pending requests on resume.
+- `Config::stopGapThreshold_ms` (default 2000, at least 4 x `watchdogCycle_ms`) and `Config::resumeGrace_ms` (default 5000, `0` disables) tune stop detection and the post-resume grace period.
+- `IGateway::setResumeListener()` reports each detected resume and the stopped duration on the notification worker thread.
+- `IHelper::dispatchLocal()` and `SubscriptionManager::dispatch()` deliver a payload to an owner's local subscribers without sending anything on the wire.
+- `docs/README.md` architecture documentation.
+
+### Changed
+- `IGateway` is now exported (`FIREBOLTTRANSPORT_EXPORT`) so consumers can mock it.
+- On Linux release builds the shared library exports only `Firebolt::*` symbols, so another Boost copy in the same process can no longer be merged with the transport's Boost.Asio statics.
+- The WebSocket IO thread starts after `connect()` is dispatched, not before.
+- `connect()` and `disconnect()` return `Error::General` when called from an event or resume callback (`disconnect()` also from the connection callback); `connect()` returns `Error::AlreadyConnected` while a `disconnect()` is running.
+- `Config::reconnect_max_attempts`, `reconnect_delay_ms` and `connect_attempt_timeout_ms` are documented as unused: `connect()` makes a single attempt and callers manage retries.
+
+### Fixed
+- `getResponseHeader()` is now case-insensitive, as HTTP requires.
+- Local subscribers of the same event now share one upstream subscription, which is kept until the last local subscriber is removed. Mixed-case events such as `Lifecycle2.onStateChanged` were not matched consistently.
+- `send()` is now serialised with `connect()`/`disconnect()`, and the message worker can no longer miss its stop wake-up.
+
 ## [1.1.13](https://github.com/rdkcentral/firebolt-cpp-transport/compare/v1.1.12...v1.1.13)
 
 ### Fixed
