@@ -177,7 +177,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: artifacts-L1-transport
+          name: artifacts-L1-firebolt-cpp-transport
           path: ./coverage-lcov
 
       - name: Compare coverage to baseline
@@ -214,7 +214,7 @@ jobs:
       - name: Download lcov artifact
         uses: actions/download-artifact@v4
         with:
-          name: artifacts-L1-transport
+          name: artifacts-L1-firebolt-cpp-transport
           path: ./coverage-lcov
 
       - name: Write new baseline JSON
