@@ -1,0 +1,660 @@
+name: Sync Branches
+description: >
+  Merge source branch into target branch and push directly.
+  On conflict or push failure, open/update fallback artifacts for human intervention.
+  Callers only need triggers, concurrency, and permissions.
+
+inputs:
+  source_branch:
+    description: Branch to sync from
+    required: false
+    default: develop
+  target_branch:
+    description: Branch to sync to
+    required: false
+    default: main
+  token:
+    description: Token for branch, PR, and issue operations.
+    required: false
+    default: ""
+  allow_github_token_fallback:
+    description: Allow a missing token input to fall back to the job token.
+    required: false
+    default: "true"
+  git_user_name:
+    description: Git committer name
+    required: false
+    default: github-actions[bot]
+  git_user_email:
+    description: Git committer email
+    required: false
+    default: github-actions[bot]@users.noreply.github.com
+  pr_branch_prefix:
+    description: Prefix for fallback PR branch
+    required: false
+    default: auto-sync
+  fallback_mode:
+    description: "Escalation profile: pr-and-issue (default) | pr-only (requires a fallback PR)"
+    required: false
+    default: pr-and-issue
+  assign_reviewers:
+    description: Comma-separated reviewers for fallback PR
+    required: false
+    default: ""
+  fallback_pr_jira_key:
+    description: Optional Jira key override for fallback PR titles (for example RDKEMW-12345)
+    required: false
+    default: ""
+  pr_labels:
+    description: Comma-separated labels for fallback PR
+    required: false
+    default: auto-sync,needs-manual-merge
+  issue_labels:
+    description: Comma-separated labels for fallback issue
+    required: false
+    default: auto-sync,needs-manual-merge,needs-human-attention
+  escalation_mentions:
+    description: Optional mentions to include in fallback issue (for example @org/team)
+    required: false
+    default: ""
+  notification_webhook_url:
+    description: Optional webhook URL for notifications (for example Slack incoming webhook).
+    required: false
+    default: ""
+  notification_on:
+    description: "When to send webhook notifications: never | human-intervention-required | all"
+    required: false
+    default: "human-intervention-required"
+  fail_on_human_intervention:
+    description: Whether to fail the action when manual intervention is required.
+    required: false
+    default: "true"
+
+outputs:
+  reason:
+    description: Machine-readable synchronization reason
+    value: ${{ steps.outcome.outputs.reason }}
+  source_sha:
+    description: Evaluated remote source commit
+    value: ${{ steps.engine.outputs.source_sha }}
+  target_sha:
+    description: Verified or last observed remote target commit
+    value: ${{ steps.engine.outputs.target_sha }}
+  result:
+    description: "Outcome: merged | skipped | human-intervention-required | failed"
+    value: ${{ steps.outcome.outputs.result }}
+  pr_number:
+    description: "Fallback PR number (if any)"
+    value: ${{ steps.pr_fallback.outputs.pr_number }}
+  issue_number:
+    description: "Fallback issue number (if any)"
+    value: ${{ steps.issue_fallback.outputs.issue_number }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve authentication token
+      id: token
+      shell: bash
+      env:
+        INPUT_TOKEN: ${{ inputs.token }}
+        ALLOW_GITHUB_TOKEN_FALLBACK: ${{ inputs.allow_github_token_fallback }}
+        DEFAULT_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        case "$ALLOW_GITHUB_TOKEN_FALLBACK" in
+          true|false) ;;
+          *) echo "::error::allow_github_token_fallback must be true or false." >&2; exit 1 ;;
+        esac
+        if [[ -n "${INPUT_TOKEN}" ]]; then
+          echo "token=${INPUT_TOKEN}" >> "$GITHUB_OUTPUT"
+          echo "source=input:token" >> "$GITHUB_OUTPUT"
+        elif [[ "$ALLOW_GITHUB_TOKEN_FALLBACK" == false ]]; then
+          echo "::error::The configured automation secret is unavailable; job-token fallback is disabled." >&2
+          exit 1
+        elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
+          echo "token=${GITHUB_TOKEN}" >> "$GITHUB_OUTPUT"
+          echo "source=env:GITHUB_TOKEN" >> "$GITHUB_OUTPUT"
+        else
+          echo "token=${DEFAULT_TOKEN}" >> "$GITHUB_OUTPUT"
+          echo "source=implicit:github.token" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Resolve and validate branch inputs
+      id: branches
+      shell: bash
+      env:
+        INPUT_SOURCE_BRANCH: ${{ inputs.source_branch }}
+        INPUT_TARGET_BRANCH: ${{ inputs.target_branch }}
+        FALLBACK_MODE: ${{ inputs.fallback_mode }}
+      run: |
+        set -euo pipefail
+
+        case "$FALLBACK_MODE" in
+          pr-and-issue|pr-only) ;;
+          *)
+            echo "reason=invalid-configuration" >> "$GITHUB_OUTPUT"
+            echo "::error::Invalid fallback_mode. Expected pr-and-issue or pr-only." >&2
+            exit 1 ;;
+        esac
+
+        validate_branch() {
+          local branch="$1"
+          local label="$2"
+
+          if [[ -z "$branch" ]]; then
+            echo "reason=invalid-configuration" >> "$GITHUB_OUTPUT"
+            echo "${label} branch must not be empty." >&2
+            exit 1
+          fi
+
+          if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+            echo "reason=invalid-configuration" >> "$GITHUB_OUTPUT"
+            echo "Invalid ${label} branch '$branch'." >&2
+            exit 1
+          fi
+        }
+
+        source_branch="$INPUT_SOURCE_BRANCH"
+        target_branch="$INPUT_TARGET_BRANCH"
+
+        validate_branch "$source_branch" "source"
+        validate_branch "$target_branch" "target"
+        if [[ "$source_branch" == "$target_branch" ]]; then
+          echo "reason=invalid-configuration" >> "$GITHUB_OUTPUT"
+          echo "Source and target branches must differ." >&2
+          exit 1
+        fi
+
+        echo "source_branch=${source_branch}" >> "$GITHUB_OUTPUT"
+        echo "target_branch=${target_branch}" >> "$GITHUB_OUTPUT"
+
+    - name: Check selected credential with read-only repository API
+      id: auth_check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        TOKEN_SOURCE: ${{ steps.token.outputs.source }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$GH_TOKEN" ]]; then
+          echo "::error::The selected authentication token is empty; refusing to use another credential." >&2
+          exit 1
+        fi
+
+        echo "Checking repository API access using ${TOKEN_SOURCE} (read-only)."
+        if ! gh api --method GET "repos/${GITHUB_REPOSITORY}" --jq .full_name; then
+          echo "::error::The selected credential failed the repository API check. See the diagnostic above; full-history checkout has not been attempted." >&2
+          exit 1
+        fi
+        echo "Repository API access succeeded. This does not verify Git transport, write access, or branch-policy bypass."
+
+    - name: Checkout full history
+      uses: actions/checkout@v4
+      with:
+        token: ${{ steps.token.outputs.token }}
+        fetch-depth: 0
+
+    - name: Prepare sync workspace
+      id: workspace
+      shell: bash
+      env:
+        AUTH_TOKEN: ${{ steps.token.outputs.token }}
+      run: |
+        set -euo pipefail
+        workdir="$(mktemp -d)"
+        git clone . "$workdir" >/dev/null
+        git -C "$workdir" checkout --detach "$GITHUB_SHA" >/dev/null
+        git -C "$workdir" remote set-url origin "https://x-access-token:${AUTH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+        echo "path=${workdir}" >> "$GITHUB_OUTPUT"
+
+    - name: Configure git identity
+      shell: bash
+      env:
+        WORKDIR: ${{ steps.workspace.outputs.path }}
+        GIT_USER_NAME: ${{ inputs.git_user_name }}
+        GIT_USER_EMAIL: ${{ inputs.git_user_email }}
+      run: |
+        set -euo pipefail
+        git -C "$WORKDIR" config user.name "$GIT_USER_NAME"
+        git -C "$WORKDIR" config user.email "$GIT_USER_EMAIL"
+
+    - name: Synchronize and verify remote history
+      id: engine
+      shell: bash
+      env:
+        WORKDIR: ${{ steps.workspace.outputs.path }}
+        SOURCE_BRANCH: ${{ steps.branches.outputs.source_branch }}
+        TARGET_BRANCH: ${{ steps.branches.outputs.target_branch }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        bash "$ACTION_PATH/scripts/sync.sh"
+
+    - name: Push fallback branch artifact
+      if: steps.engine.outputs.result == 'human-intervention-required'
+      id: fallback_branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        WORKDIR: ${{ steps.workspace.outputs.path }}
+        SOURCE_BRANCH: ${{ steps.branches.outputs.source_branch }}
+        TARGET_BRANCH: ${{ steps.branches.outputs.target_branch }}
+        SOURCE_SHA: ${{ steps.engine.outputs.source_sha }}
+        PR_BRANCH_PREFIX: ${{ inputs.pr_branch_prefix }}
+        SYNC_REASON: ${{ steps.engine.outputs.reason }}
+      run: |
+        set -euo pipefail
+        : "${SOURCE_SHA:?The sync engine did not provide a source commit.}"
+        branch_prefix="${PR_BRANCH_PREFIX}/${SOURCE_BRANCH}-to-${TARGET_BRANCH}"
+        source_sha="$SOURCE_SHA"
+
+        reason="$SYNC_REASON"
+
+        pr_branch="${branch_prefix}-${source_sha:0:12}"
+        remote_ref="$(git -C "$WORKDIR" ls-remote --heads origin "refs/heads/$pr_branch")"
+        if [[ -n "$remote_ref" ]]; then
+          git -C "$WORKDIR" fetch origin "refs/heads/$pr_branch"
+          if ! git -C "$WORKDIR" merge-base --is-ancestor "$source_sha" FETCH_HEAD; then
+            echo "::error::Existing fallback branch does not contain the evaluated source; refusing to overwrite or reuse unrelated work." >&2
+            exit 1
+          fi
+          echo "Reusing fallback branch ${pr_branch} for source commit ${source_sha}."
+        else
+          git -C "$WORKDIR" checkout -B "$pr_branch" "$source_sha"
+          git -C "$WORKDIR" push origin "$pr_branch"
+        fi
+
+        echo "fallback_branch=${pr_branch}" >> "$GITHUB_OUTPUT"
+        echo "source_sha=${source_sha}" >> "$GITHUB_OUTPUT"
+        echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+
+    - name: Ensure labels exist
+      if: steps.engine.outputs.result == 'human-intervention-required'
+      id: labels
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        PR_LABELS: ${{ inputs.pr_labels }}
+        ISSUE_LABELS: ${{ inputs.issue_labels }}
+        FALLBACK_MODE: ${{ inputs.fallback_mode }}
+      run: |
+        set -euo pipefail
+        existing_labels="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/labels?per_page=100" --jq '.[].name')"
+        ensure_labels() {
+          local csv="$1"
+          IFS=',' read -ra labels <<< "$csv"
+          for label in "${labels[@]}"; do
+            label="$(echo "$label" | xargs)"
+            if [[ -n "$label" ]] && ! grep -Fxq -- "$label" <<< "$existing_labels"; then
+              if ! gh label create "$label"; then
+                # A concurrent run may have created it first; accept it if it now exists.
+                gh api "repos/${GITHUB_REPOSITORY}/labels/$(jq -rn --arg l "$label" '$l|@uri')" --jq .name >/dev/null
+              fi
+              existing_labels+=$'\n'"$label"
+            fi
+          done
+        }
+
+        ensure_labels "$PR_LABELS"
+        if [[ "$FALLBACK_MODE" == pr-and-issue ]]; then
+          ensure_labels "$ISSUE_LABELS"
+        fi
+
+    - name: Open or update fallback PR
+      if: steps.engine.outputs.result == 'human-intervention-required'
+      id: pr_fallback
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        SOURCE_BRANCH: ${{ steps.branches.outputs.source_branch }}
+        TARGET_BRANCH: ${{ steps.branches.outputs.target_branch }}
+        SOURCE_SHA: ${{ steps.fallback_branch.outputs.source_sha }}
+        REASON: ${{ steps.fallback_branch.outputs.reason }}
+        FALLBACK_BRANCH: ${{ steps.fallback_branch.outputs.fallback_branch }}
+        PR_BRANCH_PREFIX: ${{ inputs.pr_branch_prefix }}
+        WORKDIR: ${{ steps.workspace.outputs.path }}
+        FALLBACK_PR_JIRA_KEY: ${{ inputs.fallback_pr_jira_key }}
+        PR_LABELS: ${{ inputs.pr_labels }}
+        ASSIGN_REVIEWERS: ${{ inputs.assign_reviewers }}
+      run: |
+        set -euo pipefail
+        source_branch="$SOURCE_BRANCH"
+        target_branch="$TARGET_BRANCH"
+        source_sha="$SOURCE_SHA"
+        reason="$REASON"
+        fallback_branch="$FALLBACK_BRANCH"
+        branch_prefix="${PR_BRANCH_PREFIX}/${source_branch}-to-${target_branch}"
+        workdir="$WORKDIR"
+
+        extract_jira_key() {
+          local text="$1"
+          local key=""
+          key="$(echo "$text" | grep -oE '[A-Z][A-Z0-9]+-[0-9]+' | head -n1 || true)"
+          echo "$key"
+        }
+
+        jira_key=""
+        jira_key_override="$FALLBACK_PR_JIRA_KEY"
+        if [[ -n "$jira_key_override" ]]; then
+          jira_key="$(extract_jira_key "$jira_key_override")"
+          if [[ -z "$jira_key" ]]; then
+            echo "fallback_pr_jira_key must include a Jira key like ABC-1234." >&2
+            exit 1
+          fi
+        fi
+
+        if [[ -z "$jira_key" ]]; then
+          jira_key="$(extract_jira_key "$source_branch")"
+        fi
+
+        if [[ -z "$jira_key" ]]; then
+          source_head_subject="$(git -C "$workdir" log -1 --pretty=%s "$source_sha" 2>/dev/null || true)"
+          jira_key="$(extract_jira_key "$source_head_subject")"
+        fi
+
+        if [[ -z "$jira_key" ]]; then
+          jira_key="RDKDEV-0000"
+          echo "No Jira key detected from override, source branch, or source HEAD subject; using ${jira_key}." >&2
+        fi
+
+        pr_list_json="$(gh pr list --base "$target_branch" --state open --limit 1000 --json number,headRefName,isCrossRepository)"
+        existing_pr="$(echo "$pr_list_json" | jq -r --arg head "$fallback_branch" 'map(select(.headRefName == $head and .isCrossRepository == false)) | .[0].number // empty')"
+
+        pr_title="${jira_key}: auto-sync ${source_branch} -> ${target_branch} (${reason})"
+        compare_branch="$fallback_branch"
+        compare_url="https://github.com/${GITHUB_REPOSITORY}/compare/${target_branch}...${compare_branch}?expand=1"
+        printf -v pr_body '%s\n\nReason: %s\nSource commit: %s\nFallback branch: %s\nCompare: %s\nRun: %s' \
+          "Automatic sync of ${source_branch} to ${target_branch} requires human intervention." \
+          "$reason" \
+          "$source_sha" \
+          "${compare_branch}" \
+          "$compare_url" \
+          "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+        if [[ -n "$existing_pr" ]]; then
+          gh pr edit "$existing_pr" --title "$pr_title" --body "$pr_body"
+          echo "pr_number=${existing_pr}" >> "$GITHUB_OUTPUT"
+          echo "pr_permission_denied=false" >> "$GITHUB_OUTPUT"
+          echo "pr_error_message=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        pr_create_args=(
+          pr create
+          --base "$target_branch"
+          --head "$fallback_branch"
+          --title "$pr_title"
+          --body "$pr_body"
+        )
+
+        IFS=',' read -ra labels <<< "$PR_LABELS"
+        for label in "${labels[@]}"; do
+          label="$(echo "$label" | xargs)"
+          [[ -n "$label" ]] && pr_create_args+=(--label "$label")
+        done
+
+        IFS=',' read -ra reviewers <<< "$ASSIGN_REVIEWERS"
+        for reviewer in "${reviewers[@]}"; do
+          reviewer="$(echo "$reviewer" | xargs)"
+          [[ -n "$reviewer" ]] && pr_create_args+=(--reviewer "$reviewer")
+        done
+
+        pr_create_output_file="$(mktemp)"
+        trap 'rm -f -- "$pr_create_output_file"' EXIT
+        set +e
+        gh "${pr_create_args[@]}" >"$pr_create_output_file" 2>&1
+        status=$?
+        set -e
+
+        if [[ $status -eq 0 ]]; then
+          pr_url="$(cat "$pr_create_output_file")"
+          pr_number="$(gh pr view "$pr_url" --json number --jq .number)"
+          if [[ -z "$pr_number" ]]; then
+            pr_number="$(gh pr list --base "$target_branch" --head "$fallback_branch" --state open --limit 1000 --json number --jq '.[0].number // empty')"
+          fi
+          if [[ -z "$pr_number" ]]; then
+            echo "Created PR but failed to resolve its number." >&2
+            cat "$pr_create_output_file" >&2
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+            echo "pr_permission_denied=false" >> "$GITHUB_OUTPUT"
+            echo "pr_error_message=Created PR but could not resolve PR number." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "pr_number=${pr_number}" >> "$GITHUB_OUTPUT"
+          echo "pr_permission_denied=false" >> "$GITHUB_OUTPUT"
+          echo "pr_error_message=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        create_err="$(cat "$pr_create_output_file")"
+        if echo "$create_err" | grep -Eq 'not permitted to create or approve pull requests'; then
+          manual_pr_url="https://github.com/${GITHUB_REPOSITORY}/compare/${target_branch}...${fallback_branch}?expand=1&quick_pull=1"
+          echo "::warning::GitHub Actions token cannot create PRs in this repository policy. Open PR manually: ${manual_pr_url}"
+          {
+            echo "### PR Creation Blocked By Policy"
+            echo "- Reason: GitHub Actions token is not permitted to create/approve pull requests"
+            echo "- One-click PR: ${manual_pr_url}"
+            echo "- Fallback branch: ${fallback_branch}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "pr_number=" >> "$GITHUB_OUTPUT"
+          echo "pr_permission_denied=true" >> "$GITHUB_OUTPUT"
+          echo "pr_error_message=$(echo "$create_err" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        echo "pr_number=" >> "$GITHUB_OUTPUT"
+        echo "pr_permission_denied=false" >> "$GITHUB_OUTPUT"
+        echo "pr_error_message=$(echo "$create_err" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+        echo "::error::Fallback PR creation failed: $create_err" >&2
+        exit 1
+
+    - name: Close superseded fallback PRs
+      if: steps.engine.outputs.result == 'human-intervention-required' && steps.pr_fallback.outputs.pr_number != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        SOURCE_BRANCH: ${{ steps.branches.outputs.source_branch }}
+        TARGET_BRANCH: ${{ steps.branches.outputs.target_branch }}
+        PR_BRANCH_PREFIX: ${{ inputs.pr_branch_prefix }}
+        FALLBACK_BRANCH: ${{ steps.fallback_branch.outputs.fallback_branch }}
+        SOURCE_SHA: ${{ steps.fallback_branch.outputs.source_sha }}
+        PR_NUMBER: ${{ steps.pr_fallback.outputs.pr_number }}
+      run: |
+        set -euo pipefail
+        branch_prefix="${PR_BRANCH_PREFIX}/${SOURCE_BRANCH}-to-${TARGET_BRANCH}"
+        pr_list_json="$(gh pr list --base "$TARGET_BRANCH" --state open --limit 1000 --json number,headRefName,isCrossRepository)"
+        stale_prs="$(echo "$pr_list_json" | jq -r --arg prefix "$branch_prefix" --arg keep "$FALLBACK_BRANCH" '
+          ($prefix + "-") as $dashed
+          | .[]
+          | select(.isCrossRepository == false)
+          | select(.headRefName != $keep)
+          | select(
+              .headRefName == $prefix
+              or (
+                (.headRefName | startswith($dashed))
+                and (.headRefName[($dashed | length):] | test("^[0-9a-f]{12}$"))
+              )
+            )
+          | .number
+        ')"
+
+        while IFS= read -r stale_pr; do
+          [[ -z "$stale_pr" ]] && continue
+          gh pr close "$stale_pr" --comment "Superseded by #${PR_NUMBER} for source commit ${SOURCE_SHA}. The old branch is retained so manual resolution commits can be recovered."
+        done <<< "$stale_prs"
+
+    - name: Open or update fallback issue
+      if: ${{ !cancelled() && steps.engine.outputs.result == 'human-intervention-required' && steps.fallback_branch.outcome == 'success' && steps.labels.outcome == 'success' }}
+      id: issue_fallback
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        SOURCE_BRANCH: ${{ steps.branches.outputs.source_branch }}
+        TARGET_BRANCH: ${{ steps.branches.outputs.target_branch }}
+        SOURCE_SHA: ${{ steps.fallback_branch.outputs.source_sha }}
+        REASON: ${{ steps.fallback_branch.outputs.reason }}
+        FALLBACK_BRANCH: ${{ steps.fallback_branch.outputs.fallback_branch }}
+        PR_NUMBER: ${{ steps.pr_fallback.outputs.pr_number }}
+        PR_PERMISSION_DENIED: ${{ steps.pr_fallback.outputs.pr_permission_denied }}
+        PR_ERROR_MESSAGE: ${{ steps.pr_fallback.outputs.pr_error_message }}
+        ESCALATION_MENTIONS: ${{ inputs.escalation_mentions }}
+        ISSUE_LABELS: ${{ inputs.issue_labels }}
+        FALLBACK_MODE: ${{ inputs.fallback_mode }}
+      run: |
+        set -euo pipefail
+        if [[ "${FALLBACK_MODE:-pr-and-issue}" == pr-only ]]; then
+          echo "::notice::Issue escalation intentionally disabled by the explicit pr-only profile."
+          exit 0
+        fi
+        source_branch="$SOURCE_BRANCH"
+        target_branch="$TARGET_BRANCH"
+        source_sha="$SOURCE_SHA"
+        reason="$REASON"
+        fallback_branch="$FALLBACK_BRANCH"
+        compare_url="https://github.com/${GITHUB_REPOSITORY}/compare/${target_branch}...${fallback_branch}?expand=1"
+        pr_create_url="https://github.com/${GITHUB_REPOSITORY}/compare/${target_branch}...${fallback_branch}?expand=1&quick_pull=1"
+        run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+        title="chore: auto-sync ${source_branch} -> ${target_branch} needs manual merge"
+
+        pr_note="Fallback PR is unavailable; inspect the linked run for details."
+        if [[ -n "$PR_NUMBER" ]]; then
+          pr_note="Fallback PR #${PR_NUMBER} is available for manual merge."
+        elif [[ "$PR_PERMISSION_DENIED" == "true" ]]; then
+          pr_note="Fallback PR creation was denied by token policy."
+        elif [[ -n "$PR_ERROR_MESSAGE" ]]; then
+          pr_note="Fallback PR creation encountered an error: ${PR_ERROR_MESSAGE}"
+        fi
+
+        printf -v body '%s\n\nReason: %s\nSource branch: %s\nSource commit: %s\nFallback branch: %s\nCompare: %s\nCreate PR: %s\nRun: %s\n\nPR status: %s\n\nManual merge checklist:\n- Checkout `%s` and merge `%s` into it\n- Resolve conflicts\n- Open PR with one click (base `%s`): %s\n- Merge PR after checks pass\n- Close this issue' \
+          "Automatic sync from ${source_branch} to ${target_branch} requires manual intervention." \
+          "$reason" \
+          "$source_branch" \
+          "$source_sha" \
+          "$fallback_branch" \
+          "$compare_url" \
+          "$pr_create_url" \
+          "$run_url" \
+          "$pr_note" \
+          "$fallback_branch" \
+          "$target_branch" \
+          "$target_branch" \
+          "$pr_create_url"
+        if [[ -n "$ESCALATION_MENTIONS" ]]; then
+          printf -v body '%s\n\nAttention: %s' "$body" "$ESCALATION_MENTIONS"
+        fi
+
+        issue_list_json="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title)"
+        existing_issue="$(echo "$issue_list_json" | jq -r --arg title "$title" 'map(select(.title == $title)) | .[0].number // empty')"
+
+        if [[ -n "$existing_issue" ]]; then
+          gh issue edit "$existing_issue" --title "$title" --body "$body"
+          IFS=',' read -ra labels <<< "$ISSUE_LABELS"
+          for label in "${labels[@]}"; do
+            label="$(echo "$label" | xargs)"
+            [[ -n "$label" ]] && gh issue edit "$existing_issue" --add-label "$label" >/dev/null
+          done
+          echo "issue_number=${existing_issue}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        issue_args=(issue create --title "$title" --body "$body")
+        IFS=',' read -ra labels <<< "$ISSUE_LABELS"
+        for label in "${labels[@]}"; do
+          label="$(echo "$label" | xargs)"
+          [[ -n "$label" ]] && issue_args+=(--label "$label")
+        done
+
+        issue_url="$(gh "${issue_args[@]}")"
+        issue_number="$(gh issue view "$issue_url" --json number --jq .number)"
+        if [[ -z "$issue_number" ]]; then
+          issue_number="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title | jq -r --arg title "$title" 'map(select(.title == $title)) | .[0].number // empty')"
+        fi
+        if [[ -z "$issue_number" ]]; then
+          echo "Created issue but failed to resolve its number." >&2
+          exit 1
+        fi
+        echo "issue_number=${issue_number}" >> "$GITHUB_OUTPUT"
+
+    - name: Cleanup sync workspace
+      id: cleanup
+      if: always()
+      env:
+        WORKDIR: ${{ steps.workspace.outputs.path }}
+      shell: bash
+      run: |
+        if [[ -n "$WORKDIR" ]]; then
+          rm -rf -- "$WORKDIR"
+        fi
+
+    - name: Determine outcome
+      id: outcome
+      if: always()
+      shell: bash
+      env:
+        SYNC_RESULT: ${{ steps.engine.outputs.result }}
+        SYNC_REASON: ${{ steps.engine.outputs.reason || steps.branches.outputs.reason }}
+        SOURCE_SHA: ${{ steps.engine.outputs.source_sha }}
+        TARGET_SHA: ${{ steps.engine.outputs.target_sha }}
+        SOURCE_BRANCH: ${{ inputs.source_branch }}
+        TARGET_BRANCH: ${{ inputs.target_branch }}
+        PR_NUMBER: ${{ steps.pr_fallback.outputs.pr_number }}
+        ISSUE_NUMBER: ${{ steps.issue_fallback.outputs.issue_number }}
+        PREVIOUS_STATUS: ${{ job.status }}
+        ESCALATION_FAILED: ${{ steps.pr_fallback.outcome == 'failure' || steps.issue_fallback.outcome == 'failure' || steps.labels.outcome == 'failure' }}
+        FAIL_ON_HUMAN_INTERVENTION: ${{ inputs.fail_on_human_intervention }}
+        FALLBACK_MODE: ${{ inputs.fallback_mode }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        bash "$ACTION_PATH/scripts/outcome.sh"
+
+    - name: Send optional webhook notification
+      if: always() && inputs.notification_webhook_url != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ inputs.notification_webhook_url }}
+        NOTIFICATION_ON: ${{ inputs.notification_on }}
+        RESULT: ${{ steps.outcome.outputs.result }}
+        SOURCE_BRANCH: ${{ steps.branches.outputs.source_branch }}
+        TARGET_BRANCH: ${{ steps.branches.outputs.target_branch }}
+        PR_NUMBER: ${{ steps.pr_fallback.outputs.pr_number }}
+        ISSUE_NUMBER: ${{ steps.issue_fallback.outputs.issue_number }}
+      run: |
+        set -euo pipefail
+
+        result="${RESULT:-unknown}"
+        notify_on="$(echo "${NOTIFICATION_ON}" | tr '[:upper:]' '[:lower:]')"
+
+        case "$notify_on" in
+          never)
+            exit 0
+            ;;
+          human-intervention-required)
+            [[ "$result" == "human-intervention-required" ]] || exit 0
+            ;;
+          all)
+            ;;
+          *)
+            echo "::warning::Invalid notification_on value '${NOTIFICATION_ON}'. Expected: never | human-intervention-required | all. Skipping notification."
+            exit 0
+            ;;
+        esac
+
+        run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        message="[${GITHUB_REPOSITORY}] sync ${SOURCE_BRANCH} -> ${TARGET_BRANCH}: ${result}. Run: ${run_url}"
+
+        if [[ -n "${PR_NUMBER:-}" ]]; then
+          message+=" PR: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}"
+        fi
+        if [[ -n "${ISSUE_NUMBER:-}" ]]; then
+          message+=" Issue: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}"
+        fi
+
+        payload="$(jq -n --arg text "$message" '{text: $text}')"
+        if ! curl -fsS --max-time 10 --retry 1 -X POST -H 'Content-Type: application/json' --data "$payload" "$WEBHOOK_URL" >/dev/null; then
+          echo "::warning::Notification webhook delivery failed; continuing without failing the workflow."
+          exit 0
+        fi
+
+        echo "Sent webhook notification for result '${result}'."
